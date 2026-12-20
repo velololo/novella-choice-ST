@@ -1,4 +1,4 @@
-/* Новелла с выбором v2.0.7: UI Hotfix.
+/* Новелла с выбором v2.0.8.
  * Technical tags stay in the original messages and swipes.
  */
 import {
@@ -10,6 +10,7 @@ import {
     readAudit, writeAudit, matchesReplyText, finalizeInterrupted,
 } from './history.mjs';
 import { createChoiceView } from './choice-view.mjs';
+import { installRegex } from './regex.mjs';
 
 const ctx = () => SillyTavern.getContext();
 const choices = createChoiceView(() => ctx().chat);
@@ -19,7 +20,7 @@ let epoch = 0, generation = null, regeneration = null, reviewJob = null;
 let stoppedReply = null;
 const $id = id => document.getElementById(id);
 function notify(message, kind = 'info') {
-    if (window.toastr?.[kind]) window.toastr[kind](message, '🔀 Новелла');
+    if (window.toastr?.[kind]) window.toastr[kind](message, 'Новелла');
     else console.log('[Новелла]', message);
 }
 async function shared() {
@@ -31,13 +32,14 @@ async function world() {
     return worldModule;
 }
 async function worldNames() {
+    const c = ctx();
+    if (c.getWorldInfoNames) return c.getWorldInfoNames();
     const w = await world();
-    return (w.world_names || ctx().world_names || []).slice();
+    return (w.world_names || c.world_names || []).slice();
 }
 async function loadBook(name) {
     if (bookCache.has(name)) return bookCache.get(name);
-    const w = await world(), c = ctx();
-    const loader = w.loadWorldInfo || c.loadWorldInfo;
+    const loader = ctx().loadWorldInfo || (await world()).loadWorldInfo;
     if (typeof loader !== 'function') throw new Error('SillyTavern не предоставила API чтения лорбуков');
     const data = await loader(name);
     if (!data?.entries) throw new Error(`Лорбук «${name}» не найден`);
@@ -129,7 +131,7 @@ function updateRenderedNotice(index) {
         notice = document.createElement('details');
         notice.className = 'nv2-notice';
         const summary = document.createElement('summary');
-        summary.textContent = '⚠️ Новелла: проверь соответствие текущему шагу';
+        summary.textContent = 'Проверь соответствие текущему шагу';
         const explanation = document.createElement('div');
         explanation.className = 'nv2-notice-reason';
         notice.append(summary, explanation);
@@ -349,14 +351,18 @@ function status(state, S) {
     if (!state) return 'Не запущено. Выбери сюжетный лорбук и нажми «Запустить».\n\nНе подключай этот же лорбук как обычный активный World Info: иначе SillyTavern может показать модели будущие стадии.';
     const st = S && stageFor(state, S);
     if (!st) return `Не найдена стадия ${state.stage}`;
-    const lines = [`🎪 ${st.id} — ${st.name}`];
-    if (state.done) lines.push('🏁 Завершено');
-    else if (state.pending) lines.push('🔀 Выбери продолжение под ответом персонажа');
-    else if (st.ending) lines.push('🏁 Следующий ответ: финал');
-    else lines.push(`🔪 ${state.step}/${st.steps.length} — ${st.steps[state.step - 1]?.title || '?'}`);
+    const lines = [`Стадия ${st.id}` + (st.name !== st.id ? ` — ${st.name}` : '')];
+    if (state.done) lines.push('Сюжет завершён');
+    else if (state.pending) lines.push('Выбери продолжение под ответом персонажа');
+    else if (st.ending) lines.push('Следующий ответ — финал');
+    else {
+        const title = st.steps[state.step - 1]?.title;
+        const label = `Шаг ${state.step}`;
+        lines.push(`${label}/${st.steps.length}` + (title && title !== label ? ` — ${title}` : ''));
+    }
     if (state.warning) lines.push('', state.warning);
     if (state.lastCheck) lines.push('', 'Проверка: ' + state.lastCheck);
-    if (S.warnings.length) lines.push('', '⚠️ Лорбук: ' + S.warnings.slice(0, 3).join('; '));
+    if (S.warnings.length) lines.push('', 'Лорбук: ' + S.warnings.slice(0, 3).join('; '));
     return lines.join('\n');
 }
 function render(state, S, error = '') {
@@ -408,7 +414,7 @@ async function fillProfiles() {
     select.replaceChildren(...options);
     if (options.some(o => o.value === selected)) select.value = selected;
     else if (selected) {
-        select.add(new Option('⚠️ Профиль недоступен: ' + selected, selected));
+        select.add(new Option('Профиль недоступен: ' + selected, selected));
         select.value = selected;
     }
 }
@@ -469,25 +475,26 @@ function buildPanel() {
     host.insertAdjacentHTML('beforeend', `
     <div class="nv2-panel" id="nv2-panel">
       <div class="inline-drawer">
-        <div class="inline-drawer-toggle inline-drawer-header"><b>🔀 Новелла с выбором v2.0.7</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+        <div class="inline-drawer-toggle inline-drawer-header"><b>Новелла с выбором v2.0.8</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
         <div class="inline-drawer-content">
           <label for="nv2-book">Сюжетный лорбук</label>
-          <div class="nv2-row"><select class="text_pole" id="nv2-book"></select><button class="menu_button nv2-icon" id="nv2-refresh" type="button" title="Обновить">↻</button></div>
-          <div class="nv2-row"><button class="menu_button nv2-main" id="nv2-start" type="button">▶ Запустить</button></div>
+          <div class="nv2-row"><select class="text_pole" id="nv2-book"></select><button class="menu_button nv2-icon" id="nv2-refresh" type="button" title="Обновить" aria-label="Обновить лорбуки"><i class="fa-solid fa-rotate" aria-hidden="true"></i></button></div>
+          <div class="nv2-row"><button class="menu_button nv2-main" id="nv2-start" type="button">Запустить</button></div>
           <pre class="nv2-status" id="nv2-status"></pre>
-          <div class="nv2-row"><button class="menu_button" id="nv2-back" type="button">⏮ Назад</button><button class="menu_button" id="nv2-next" type="button">⏭ Шаг выполнен</button></div>
+          <div class="nv2-row"><button class="menu_button" id="nv2-back" type="button">Назад</button><button class="menu_button" id="nv2-next" type="button">Шаг выполнен</button></div>
           <div class="nv2-row"><select class="text_pole" id="nv2-stage"></select><button class="menu_button" id="nv2-go" type="button">Перейти</button></div>
           <label for="nv2-mode">Переход шагов</label>
           <select class="text_pole" id="nv2-mode"><option value="self">Самопроверка (0 дополнительных запросов)</option><option value="external">Внешний проверяющий (+1 запрос)</option><option value="manual">Вручную (0 дополнительных запросов)</option></select>
           <div id="nv2-review-options" hidden>
             <label for="nv2-review-profile">Модель для внешнего проверяющего — через профиль подключения</label>
-            <div class="nv2-row"><select class="text_pole" id="nv2-review-profile"><option value="">Текущая модель (дорого, если флагман)</option></select><button class="menu_button nv2-icon" id="nv2-review-refresh" type="button" title="Обновить профили">↻</button></div>
+            <div class="nv2-row"><select class="text_pole" id="nv2-review-profile"><option value="">Текущая модель (дорого, если флагман)</option></select><button class="menu_button nv2-icon" id="nv2-review-refresh" type="button" title="Обновить профили" aria-label="Обновить профили"><i class="fa-solid fa-rotate" aria-hidden="true"></i></button></div>
             <small>Чтобы выбрать дешёвую модель, заранее создай для неё профиль в Connection Manager SillyTavern. Выбор профиля не меняет модель основного чата.</small>
           </div>
           <label for="nv2-depth">Глубина системного инжекта</label>
-          <select class="text_pole" id="nv2-depth"><option value="0">0 — после истории (по умолчанию)</option><option value="2">2 — как в старом «Цирке»</option></select>
-          <div class="nv2-row"><button class="menu_button" id="nv2-off" type="button">✖ Выключить</button></div>
-          <small>⚠️ Для скрытия &lt;nv_state&gt; и &lt;nv_check&gt; установи оба Regex из файла novella-choice-regex-v2.0.3.json через встроенный Regex SillyTavern. Расширение сохраняет теги в истории для модели и не прячет их само. Не активируй сценарный лорбук через обычный World Info.</small>
+          <select class="text_pole" id="nv2-depth"><option value="0">0 — после истории (по умолчанию)</option><option value="2">2 — перед двумя последними сообщениями</option></select>
+          <div class="nv2-row"><button class="menu_button" id="nv2-off" type="button">Выключить</button></div>
+          <small id="nv2-regex">Скрытие служебных блоков настраивается в Regex → Global.</small>
+          <small>Не активируй сюжетный лорбук через обычный World Info.</small>
         </div>
       </div>
     </div>`);
@@ -680,10 +687,24 @@ async function onChatChanged() {
     document.querySelectorAll('#chat .mes[mesid]').forEach(el => updateRenderedNotice(Number(el.getAttribute('mesid'))));
 }
 
+async function setupRegex(context) {
+    let result;
+    try {
+        result = await installRegex(context);
+    } catch (error) {
+        console.warn('[Новелла] Не удалось установить Regex', error);
+    }
+    const hint = $id('nv2-regex');
+    if (!hint || result === 'ready') return;
+    hint.textContent = result === 'disabled'
+        ? 'Для скрытия служебных блоков включи встроенное расширение Regex и обнови страницу.'
+        : 'Не удалось установить правила Regex. Проверь файлы расширения или импортируй novella-choice-regex-v2.0.3.json вручную.';
+}
+
 async function startup() {
     buildPanel();
     choices.observe();
-    const c = ctx(), ev = c.event_types;
+    const c = ctx(), ev = c.eventTypes ?? c.event_types;
     c.eventSource.on(ev.GENERATION_AFTER_COMMANDS, onAfterCommands);
     c.eventSource.on(ev.GENERATION_ENDED, () => onGenerationEnd(false));
     c.eventSource.on(ev.GENERATION_STOPPED, () => onGenerationEnd(true));
@@ -718,6 +739,6 @@ async function startup() {
     });
     if (ev.WORLDINFO_UPDATED) c.eventSource.on(ev.WORLDINFO_UPDATED, () => { bookCache.clear(); });
     if (ev.WORLDINFO_SETTINGS_UPDATED) c.eventSource.on(ev.WORLDINFO_SETTINGS_UPDATED, () => { bookCache.clear(); });
-    await onChatChanged();
+    await Promise.all([onChatChanged(), setupRegex(c)]);
 }
 jQuery(() => { void startup().catch(e => console.error('[Новелла] Ошибка запуска', e)); });

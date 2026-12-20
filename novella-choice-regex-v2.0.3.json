@@ -1,0 +1,36 @@
+[
+  {
+    "findRegex": "/(?:<\\/(?:think|thinking|reasoning|analysis)\\s*>\\s*)?<(nv_state|nv_check)\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>[ \\t]*(?:\\r?\\n)?/gi",
+    "replaceString": "",
+    "trimStrings": [],
+    "placement": [
+      2
+    ],
+    "disabled": false,
+    "runOnEdit": true,
+    "substituteRegex": 0,
+    "scriptName": "Новелла · скрыть nv_state + nv_check от игрока",
+    "id": "ae312546-019d-44d3-8000-24fb63245a00",
+    "markdownOnly": true,
+    "promptOnly": false,
+    "minDepth": null,
+    "maxDepth": null
+  },
+  {
+    "findRegex": "/(?:<\\/(?:think|thinking|reasoning|analysis)\\s*>\\s*)?<(nv_state|nv_check)\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>[ \\t]*(?:\\r?\\n)?/gi",
+    "replaceString": "",
+    "trimStrings": [],
+    "placement": [
+      2
+    ],
+    "disabled": false,
+    "runOnEdit": true,
+    "substituteRegex": 0,
+    "scriptName": "Новелла · убрать техблоки из старой истории для ИИ (глубина 5+)",
+    "id": "ae312546-019d-44d3-8000-24fb63245a01",
+    "markdownOnly": false,
+    "promptOnly": true,
+    "minDepth": 5,
+    "maxDepth": null
+  }
+]

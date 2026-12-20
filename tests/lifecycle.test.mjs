@@ -18,8 +18,7 @@ const book = { entries: [{ content: `
  <choice><question>Finish the route?</question><option to="end">Finish</option></choice>
 </stage>
 <stage id="end"><outcome>Safe</outcome><end/></stage>` }] };
-function reply(n, complete = 'yes', stage = '1') {
-    const count = { '1': 3, '2a': 2, end: 1 }[stage];
+function reply(n, complete = 'yes', stage = '1', count = { '1': 3, '2a': 2, end: 1 }[stage]) {
     return `<nv_state>\nstage: ${stage}\nbeat: ${n}/${count}\ngoal: test\nlimit: stop\n</nv_state>
 Story text.
 <nv_check>\ncomplete: ${complete}\noverrun: no\n</nv_check>`;
@@ -1015,3 +1014,50 @@ test('editing an invalid reply removes its stale per-message diagnostic until th
     await edit(msg, 'Bad format');
     assert.ok(row(msg).querySelector('.nv2-notice'));
 });
+
+test('panel uses neutral labels and the active lorebook titles without decorative emoji', async () => {
+    await start();
+    assert.match(node('nv2-status').textContent, /^Стадия 1\nШаг 1\/3 — First/);
+    await branch();
+    assert.match(node('nv2-status').textContent, /^Стадия 2a\nШаг 1\/2 — Perimeter lockdown/);
+    assert.doesNotMatch(node('extensions_settings2').html + node('nv2-status').textContent, /\p{Extended_Pictographic}/u);
+});
+
+for (const [length, width] of [[1, 1], [14, 6]]) {
+    test(`independent book with a non-numeric starting ID (forks=${length}, options per fork=${width})`, async t => {
+        const name = `book-${length}`;
+        const stages = Array.from({ length }, (_, n) => {
+            const options = Array.from({ length: width }, (_, i) =>
+                `<option to="${i === width - 1 && n + 1 < length ? 'part' + (n + 1) : 'finish'}">Option ${i}</option>`);
+            return `<stage id="part${n}"><name>Chapter ${n}</name><beat title="Turn">Act</beat>
+                <choice><question>Route ${n}?</question>${options.join('')}</choice></stage>`;
+        });
+        stages.push('<stage id="finish"><end/><outcome>Closed</outcome></stage>');
+        const original = context.loadWorldInfo;
+        t.after(() => { context.loadWorldInfo = original; });
+        context.loadWorldInfo = async requested => {
+            assert.equal(requested, name);
+            return { entries: stages.map(content => ({ content })) };
+        };
+        requests.length = 0;
+        await load({ chat: [{ name: 'Character ' + length, mes: 'Welcome', extra: {} }], metadata: {} }, name);
+        node('nv2-book').value = name;
+        await click('start');
+        for (let n = 0; n < length; n++) {
+            const raw = await begin();
+            assert.ok(raw.includes(`stage: part${n}\nbeat: 1/1`));
+            assert.doesNotMatch(raw, /Perimeter lockdown|Environmental hazard/);
+            await finish(reply(1, 'yes', 'part' + n, 1));
+            assert.equal(buttons().length, width);
+            assert.equal(row().querySelector('.nv2-question').textContent, `Route ${n}?`);
+            await select(width - 1);
+        }
+        await load(saved, name);
+        position('finish', 1, length);
+        assert.equal(node('chat').querySelectorAll('.nv2-fork').length, length);
+        assert.ok(node('chat').querySelectorAll('.nv2-option').every(button => button.disabled));
+        await begin();
+        await finish(reply(1, 'yes', 'finish', 1));
+        position('finish', 1, length, false, true);
+    });
+}
