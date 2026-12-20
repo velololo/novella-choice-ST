@@ -7,22 +7,54 @@
 .nv2-panel label{display:block;margin-top:10px}
 .nv2-panel select.text_pole{width:100%;max-width:100%;min-width:0}
 .nv2-status{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;font-size:.92em;line-height:1.5;max-height:220px;overflow:auto;background:rgba(0,0,0,.16);border-radius:10px;padding:10px;margin:8px 0}
-.nv2-overlay{position:fixed;inset:0;z-index:2147483000;display:flex;justify-content:center;align-items:center;background:rgba(0,0,0,.62);padding:16px;box-sizing:border-box;overscroll-behavior:contain}
-.nv2-dialog{box-sizing:border-box;width:min(460px,100%);max-width:100%;max-height:min(80dvh,680px);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;background:var(--SmartThemeBlurTintColor,#211f27);color:var(--SmartThemeBodyColor,#eee);border:1px solid var(--SmartThemeBorderColor,#666);box-shadow:0 18px 55px rgba(0,0,0,.6);border-radius:16px;padding:18px;line-height:1.4}
-.nv2-dialog h3{font:inherit;font-weight:700;font-size:1.08rem;line-height:1.45;margin:0 0 14px;overflow-wrap:anywhere}
-.nv2-dialog button{box-sizing:border-box;display:block;width:100%;min-height:44px;padding:12px 14px;margin:8px 0;border-radius:12px;border:1px solid var(--SmartThemeBorderColor,#666);background:rgba(255,255,255,.08);color:inherit;font:inherit;text-align:left;white-space:normal;overflow-wrap:anywhere;touch-action:manipulation;cursor:pointer}
-.nv2-dialog button:focus-visible{outline:3px solid var(--SmartThemeQuoteColor,#7c9aff);outline-offset:2px}
-.nv2-dialog button:hover{background:rgba(255,255,255,.15)}
-.nv2-dialog .nv2-later{text-align:center;opacity:.75}
-.nv2-fab{position:fixed;z-index:2147482000;right:max(10px,env(safe-area-inset-right));bottom:calc(98px + env(safe-area-inset-bottom));padding:12px 16px;max-width:min(80vw,280px);border-radius:99px;background:var(--SmartThemeBlurTintColor,#211f27);color:var(--SmartThemeBodyColor,#eee);border:1px solid var(--SmartThemeBorderColor,#666);box-shadow:0 4px 18px rgba(0,0,0,.4);font:inherit;cursor:pointer}
-.nv2-panel [hidden],.nv2-fab[hidden]{display:none!important}
-@media(max-width:600px){
- .nv2-overlay{align-items:flex-end;padding:8px 8px max(8px,env(safe-area-inset-bottom));}
- .nv2-dialog{width:100%;max-height:min(78dvh,720px);max-height:min(78svh,720px);border-radius:17px 17px 12px 12px;padding:16px 14px;}
- .nv2-dialog button{min-height:48px;padding:13px 14px}
- .nv2-panel .nv2-row button{min-height:44px}
+.nv2-panel [hidden]{display:none!important}
+
+/* A sibling of .mes_text. Let ST and Regex own the message itself. */
+.nv2-choices {
+    margin: .75em var(--mes-right-spacing, 0px) .25em 0;
+    min-width: 0;
+    max-width: 100%;
+    color: var(--SmartThemeBodyColor, inherit);
+    line-height: 1.4;
+    overflow-wrap: anywhere;
 }
-@media(max-height:480px){.nv2-dialog{max-height:calc(100dvh - 20px)}.nv2-overlay{align-items:center}}
+.nv2-fork {
+    border-top: 1px solid var(--SmartThemeBorderColor, currentColor);
+    padding-top: .65em;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: .35em;
+}
+.nv2-fork + .nv2-fork { margin-top: .75em; }
+.nv2-question { font-weight: 600; margin-bottom: .15em; }
+.nv2-fork .nv2-option {
+    box-sizing: border-box;
+    min-height: 38px;
+    padding: .45em .75em;
+    border: 1px solid var(--SmartThemeBorderColor, currentColor);
+    border-radius: .55em;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: start;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+.nv2-option:enabled:hover { background: color-mix(in srgb, currentColor 8%, transparent); }
+.nv2-option:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.nv2-fork .nv2-option:disabled { cursor: default; opacity: .68; }
+.nv2-fork .nv2-option[aria-pressed="true"] {
+    opacity: 1;
+    font-weight: 600;
+    border-color: currentColor;
+    background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.nv2-option[aria-pressed="true"]::before { content: '✓ '; }
+@media (max-width: 600px), (pointer: coarse) {
+    .nv2-fork .nv2-option, .nv2-panel .nv2-row button { min-height: 44px; }
+}
 
 /* No global streaming visibility rule. Display masking belongs to Regex. */
 /* Non-destructive warning attached to the message, not inserted into story text. */

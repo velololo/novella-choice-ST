@@ -1,5 +1,5 @@
 {
-  "display_name": "🔀 Новелла с выбором (v2.0.6 Story State Synchronization Hotfix)",
+  "display_name": "🔀 Новелла с выбором (v2.0.7 UI Hotfix)",
   "loading_order": 50,
   "requires": [],
   "optional": [],
@@ -7,6 +7,6 @@
   "css": "style.css",
   "generate_interceptor": "novellaChoiceBeforeGenerate",
   "author": "Vicky (original) / community rewrite for Velociraptor",
-  "version": "2.0.6",
+  "version": "2.0.7",
   "homePage": ""
 }

@@ -1,4 +1,4 @@
-/* Новелла с выбором v2.0.6: Story State Synchronization Hotfix.
+/* Новелла с выбором v2.0.7: UI Hotfix.
  * Technical tags stay in the original messages and swipes.
  */
 import {
@@ -6,11 +6,14 @@ import {
     parseGeneratedReply, headerMatches, judgePrompt, judgeResult,
 } from './engine.mjs';
 import {
-    MOD, startSession, migrate, project, reconcile, recordAction, recordReply, readAudit, writeAudit, finalizeInterrupted,
+    MOD, startSession, migrate, project, reconcile, recordAction, recordReply,
+    readAudit, writeAudit, matchesReplyText, finalizeInterrupted,
 } from './history.mjs';
+import { createChoiceView } from './choice-view.mjs';
 
 const ctx = () => SillyTavern.getContext();
-let worldModule, sharedModule, choiceOpen = false;
+const choices = createChoiceView(() => ctx().chat);
+let worldModule, sharedModule;
 const bookCache = new Map();
 let epoch = 0, generation = null, regeneration = null, reviewJob = null;
 let stoppedReply = null;
@@ -83,15 +86,22 @@ function injectCurrent(state, S) {
 }
 function commit(state, S, persist = true) {
     if (ctx().chatMetadata?.[MOD] !== state) return;
-    if (!state.pending || modalHead !== activeHead(state)) closeChoice();
     injectCurrent(state, S);
     render(state, S);
     if (persist) return saveState(state);
 }
-function reportError(error) {
-    closeChoice();
+function reportError(error, story) {
+    choices.clear();
     injectCurrent(null, null);
-    render(null, null, error.message);
+    const state = stateOf();
+    if (story && state && Number.isInteger(error.messageIndex)) {
+        // Keep only the read-only UI before the failed audit. Never commit
+        // this prefix or use it for generation.
+        const prefix = ctx().chat.slice(0, error.messageIndex);
+        const { lastReply } = project(state, story, prefix);
+        choices.show({ timeline: state.timeline, lastReply, pending: false }, story, null, prefix);
+    }
+    render(state, null, error.message);
     notify(error.message, 'warning');
 }
 function inactive(abort) {
@@ -100,6 +110,7 @@ function inactive(abort) {
         reportError(new Error('В метаданных нет названия сюжетного лорбука. Восстанови резервную копию чата.'));
         return;
     }
+    choices.clear();
     injectCurrent(null, null);
     render(null, null);
 }
@@ -113,7 +124,7 @@ function updateRenderedNotice(index) {
     const textNode = messageNode?.querySelector('.mes_text');
     if (!textNode) return; // ST will notify us again when the message is rendered.
     let notice = messageNode.querySelector('.nv2-notice');
-    if (!audit?.warning) { notice?.remove(); return; }
+    if (!audit?.warning || !matchesReplyText(msg, audit)) { notice?.remove(); return; }
     if (!notice) {
         notice = document.createElement('details');
         notice.className = 'nv2-notice';
@@ -214,7 +225,6 @@ async function checkExternally(job) {
         reviewJob = null;
         updateRenderedNotice(index);
         if (draft.warning) notify(draft.warning, 'warning');
-        if (draft.pending) void openChoice();
         await commit(job.state, S);
     } catch (error) {
         if (current(job)) reportError(error);
@@ -292,7 +302,6 @@ function processReply(request, msg, interrupted) {
         if (request.ended) void checkExternally(reviewJob);
     } else {
         if (state.warning) notify(state.warning, 'warning');
-        if (state.pending) void openChoice();
     }
 }
 
@@ -333,7 +342,7 @@ function onMessageReceived(index, type) {
         const stream = ctx().streamingProcessor;
         const aborted = stream !== request.previousStream && (stream?.isStopped || stream?.abortController?.signal.aborted);
         processReply(request, msg, request.interrupted || aborted);
-    } catch (error) { reportError(error); }
+    } catch (error) { reportError(error, request.story); }
 }
 
 function status(state, S) {
@@ -342,7 +351,7 @@ function status(state, S) {
     if (!st) return `Не найдена стадия ${state.stage}`;
     const lines = [`🎪 ${st.id} — ${st.name}`];
     if (state.done) lines.push('🏁 Завершено');
-    else if (state.pending) lines.push('🔀 Ожидается нажатие кнопки выбора');
+    else if (state.pending) lines.push('🔀 Выбери продолжение под ответом персонажа');
     else if (st.ending) lines.push('🏁 Следующий ответ: финал');
     else lines.push(`🔪 ${state.step}/${st.steps.length} — ${st.steps[state.step - 1]?.title || '?'}`);
     if (state.warning) lines.push('', state.warning);
@@ -351,13 +360,10 @@ function status(state, S) {
     return lines.join('\n');
 }
 function render(state, S, error = '') {
+    if (state && S) showChoices(state, S);
     const st = $id('nv2-status');
     if (!st) return;
     st.textContent = error || status(state, S);
-    const q = $id('nv2-choice');
-    if (q) q.hidden = !state?.pending;
-    const fab = $id('nv2-fab');
-    if (fab) fab.hidden = !state?.pending || choiceOpen;
     const mode = $id('nv2-mode');
     if (mode) mode.value = state?.mode || 'self';
     const reviewer = $id('nv2-review-profile');
@@ -373,14 +379,15 @@ async function refreshUI() {
     const ref = scope();
     const { state, chat } = ref;
     if (!state) return inactive();
+    let S;
     try {
-        const S = await storyFor(state);
+        S = await storyFor(state);
         if (!current(ref) || generation) return;
         const migrated = migrate(state, S, chat);
         const { changed } = reconcile(state, S, chat);
         await commit(state, S, migrated || changed);
     } catch (error) {
-        if (current(ref)) reportError(error);
+        if (current(ref)) reportError(error, S);
     }
 }
 async function fillProfiles() {
@@ -421,70 +428,21 @@ function fillStages(S) {
     if (options.some(o => o.value === previous)) select.value = previous;
 }
 
-function activeHead(state) {
-    const anchor = state.lastReply ? readAudit(ctx().chat[state.lastReply.index]) : state.timeline;
-    return anchor?.actions?.at(-1)?.id ?? anchor?.id;
-}
-let modalNode = null, modalHead = null;
-function closeChoice() {
-    modalNode?.remove(); modalNode = null; modalHead = null; choiceOpen = false;
-    const s = stateOf();
-    const fab = $id('nv2-fab');
-    if (fab) fab.hidden = !s?.pending;
-}
-async function openChoice() {
-    if (choiceOpen) return;
-    const state = stateOf(); if (!state?.pending) return;
-    const ref = scope(), head = activeHead(state);
-    if (!head || generation) return;
-    try {
-        const S = await storyFor(state);
-        if (!current(ref) || choiceOpen || generation || project(state, S, ref.chat).head !== head) return;
-        const stage = stageFor(state, S);
-        if (!stage?.choice || !state.pending) return;
-        modalHead = head;
-        choiceOpen = true;
-        const overlay = document.createElement('div');
-        overlay.className = 'nv2-overlay'; overlay.setAttribute('role', 'presentation');
-        const dialog = document.createElement('section');
-        dialog.className = 'nv2-dialog'; dialog.setAttribute('role', 'dialog');
-        dialog.setAttribute('aria-modal', 'true'); dialog.setAttribute('aria-label', 'Сюжетный выбор');
-        const title = document.createElement('h3'); title.textContent = `🔀 ${stage.choice.question}`;
-        dialog.append(title);
-        stage.choice.options.forEach((opt, i) => {
-            const button = document.createElement('button'); button.type = 'button';
-            button.className = 'nv2-option'; button.textContent = opt.label;
-            button.addEventListener('click', () => {
-                if (!current(ref) || modalHead !== head || !state.pending) return;
-                closeChoice();
-                void runAction(async () => {
-                    if (project(state, S, ref.chat).head !== head) return;
-                    recordAction(state, S, ref.chat, 'choice', i);
-                    await commit(state, S);
-                    if (current(ref)) notify(`Выбрано: ${opt.label}`, 'success');
-                });
-            });
-            dialog.append(button);
+function showChoices(state, S) {
+    const ref = scope();
+    choices.show(state, S, (head, index, label) => {
+        if (!current(ref) || !state.pending || generation || regeneration || reviewJob) return;
+        void runAction(async () => {
+            const cursor = project(state, S, ref.chat);
+            if (cursor.head !== head || !cursor.snap.pending) return;
+            recordAction(state, S, ref.chat, 'choice', index);
+            // commit repaints and locks the buttons before the first await.
+            await commit(state, S);
+            if (current(ref)) notify(`Выбрано: ${label}`, 'success');
         });
-        const later = document.createElement('button'); later.type = 'button'; later.className = 'nv2-later';
-        later.textContent = 'Позже'; later.addEventListener('click', closeChoice);
-        dialog.append(later);
-        overlay.append(dialog);
-        overlay.addEventListener('click', e => { if (e.target === overlay) closeChoice(); });
-        overlay.addEventListener('keydown', e => {
-            if (e.key === 'Escape') { e.preventDefault(); closeChoice(); }
-            if (e.key === 'Tab') {
-                const all = Array.from(dialog.querySelectorAll('button'));
-                const first = all[0], last = all[all.length - 1];
-                if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-                else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
-            }
-        });
-        document.body.append(overlay); modalNode = overlay;
-        dialog.querySelector('button')?.focus();
-        render(state, S);
-    } catch (error) { if (current(ref)) reportError(error); }
+    });
 }
+
 async function runAction(fn) {
     if (generation || reviewJob) { notify('Сначала завершится генерация или проверка ответа', 'warning'); return; }
     try { await fn(); }
@@ -503,7 +461,6 @@ function changeStory(kind, value) {
         if (['mode', 'reviewProfile', 'depth'].includes(kind)) state[kind] = value;
         else recordAction(state, S, chat, kind, value);
         await commit(state, S);
-        if (current(ref) && state.pending) void openChoice();
     });
 }
 function buildPanel() {
@@ -512,11 +469,11 @@ function buildPanel() {
     host.insertAdjacentHTML('beforeend', `
     <div class="nv2-panel" id="nv2-panel">
       <div class="inline-drawer">
-        <div class="inline-drawer-toggle inline-drawer-header"><b>🔀 Новелла с выбором v2.0.6</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+        <div class="inline-drawer-toggle inline-drawer-header"><b>🔀 Новелла с выбором v2.0.7</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
         <div class="inline-drawer-content">
           <label for="nv2-book">Сюжетный лорбук</label>
           <div class="nv2-row"><select class="text_pole" id="nv2-book"></select><button class="menu_button nv2-icon" id="nv2-refresh" type="button" title="Обновить">↻</button></div>
-          <div class="nv2-row"><button class="menu_button nv2-main" id="nv2-start" type="button">▶ Запустить</button><button class="menu_button" id="nv2-choice" type="button" hidden>🔀 Выбор</button></div>
+          <div class="nv2-row"><button class="menu_button nv2-main" id="nv2-start" type="button">▶ Запустить</button></div>
           <pre class="nv2-status" id="nv2-status"></pre>
           <div class="nv2-row"><button class="menu_button" id="nv2-back" type="button">⏮ Назад</button><button class="menu_button" id="nv2-next" type="button">⏭ Шаг выполнен</button></div>
           <div class="nv2-row"><select class="text_pole" id="nv2-stage"></select><button class="menu_button" id="nv2-go" type="button">Перейти</button></div>
@@ -534,9 +491,6 @@ function buildPanel() {
         </div>
       </div>
     </div>`);
-    const fab = document.createElement('button'); fab.id = 'nv2-fab'; fab.className = 'nv2-fab';
-    fab.type = 'button'; fab.textContent = '🔀 Сделать выбор'; fab.hidden = true;
-    fab.addEventListener('click', openChoice); document.body.append(fab);
     $id('nv2-review-refresh').addEventListener('click', () => runAction(fillProfiles));
     $id('nv2-review-profile').addEventListener('change', () => changeStory('reviewProfile', $id('nv2-review-profile').value));
     $id('nv2-refresh').addEventListener('click', () => runAction(async () => { bookCache.clear(); await fillBooks(); notify('Список обновлён'); }));
@@ -553,18 +507,16 @@ function buildPanel() {
         if (!ctx().chatMetadata) throw new Error('Не удалось получить метаданные чата');
         startSession(state, ref.chat);
         ctx().chatMetadata[MOD] = state;
-        closeChoice();
         await commit(state, S);
         if (stateOf() === state) notify('Сюжет запущен в текущем чате', 'success');
     }));
-    $id('nv2-choice').addEventListener('click', openChoice);
     $id('nv2-next').addEventListener('click', () => changeStory('next'));
     $id('nv2-back').addEventListener('click', () => changeStory('back'));
     $id('nv2-go').addEventListener('click', () => changeStory('goto', $id('nv2-stage').value));
     $id('nv2-mode').addEventListener('change', () => changeStory('mode', $id('nv2-mode').value));
     $id('nv2-depth').addEventListener('change', () => changeStory('depth', Number($id('nv2-depth').value)));
     $id('nv2-off').addEventListener('click', () => runAction(async () => {
-        closeChoice();
+        choices.clear();
         const c = ctx(); if (c.chatMetadata) delete c.chatMetadata[MOD];
         injectCurrent(null, null); render(null, null);
         await c.saveMetadata?.();
@@ -598,9 +550,10 @@ window.novellaChoiceBeforeGenerate = async function (_chat, _contextSize, abort,
     if (!state) return inactive(abort);
     const prior = type === 'regenerate' && current(regeneration) ? regeneration : null;
     regeneration = null;
+    let S;
     try {
         if (prior?.error) throw prior.error;
-        const S = await storyFor(state);
+        S = await storyFor(state);
         if (!current(ref)) { abort(true); return; }
         discardStaleReview();
         if (reviewJob || generation) {
@@ -615,9 +568,10 @@ window.novellaChoiceBeforeGenerate = async function (_chat, _contextSize, abort,
         }
         if (cursor.changed) commit(state, S, false);
         if (cursor.snap.pending) {
-            abort(true); notify('Сначала выбери вариант продолжения', 'warning'); void openChoice(); return;
+            showChoices(state, S);
+            abort(true); notify('Сначала выбери продолжение под ответом персонажа', 'warning'); return;
         }
-        closeChoice();
+        if (target || prior) choices.hide(target || prior.old);
         injectCurrent({ ...state, ...cursor.snap }, S);
         generation = {
             ...ref, story: S, type, cursor, target, index, old: prior?.old,
@@ -625,7 +579,7 @@ window.novellaChoiceBeforeGenerate = async function (_chat, _contextSize, abort,
         };
     } catch (error) {
         abort(true);
-        if (current(ref)) reportError(error);
+        if (current(ref)) reportError(error, S);
     }
 };
 
@@ -662,16 +616,63 @@ async function onGenerationEnd(stopped) {
 }
 
 async function onHistoryChanged() {
+    lastEdit = null;
     discardStaleReview();
     generation = stoppedReply = null;
-    closeChoice();
+    choices.clear();
     await refreshUI();
 }
 
+// messageEditDone emits MESSAGE_EDITED after writing mes and its active
+// swipe, then MESSAGE_UPDATED after formatting. Cancel emits only UPDATED.
+let lastEdit;
+async function onMessageEdited(id) {
+    const index = Number(id), msg = ctx().chat[index];
+    if (!stateOf() || !msg || msg.is_user || msg.is_system) return;
+    const audit = readAudit(msg);
+    const valid = matchesReplyText(msg, audit);
+    // One refresh per change of validity, including when undo restores the
+    // exact checked text. Avoid a warning and a full replay on every key.
+    if (lastEdit?.msg === msg && lastEdit.sid === msg.swipe_id
+        && lastEdit.auditId === audit?.id && lastEdit.valid === valid) return;
+    lastEdit = { msg, sid: msg.swipe_id, auditId: audit?.id, valid };
+    updateRenderedNotice(index);
+    discardStaleReview();
+    if (current(generation)) {
+        // Only the prefix can be verified while ST is writing a new variant.
+        // Leave the in-flight request and saved state untouched.
+        const { state, story, chat, index: end } = generation;
+        if (index >= end) return;
+        try {
+            const { snap, lastReply } = project(state, story, chat, end);
+            render({ ...state, ...snap, lastReply }, story);
+        } catch (error) { reportError(error, story); }
+        return;
+    }
+    await refreshUI();
+}
+
+async function onMessageUpdated(id) {
+    await onMessageEdited(id);
+    lastEdit = null;
+    choices.repaint();
+    updateRenderedNotice(Number(id));
+}
+
+function onAutoSave({ target }) {
+    // In 1.16.0 messageEditAuto writes mes in a delegated document handler
+    // without emitting MESSAGE_EDITED. Read the saved value as input bubbles
+    // to window, never the editor's unsaved draft.
+    if (target?.id !== 'curEditTextarea' || !ctx().powerUserSettings?.auto_save_msg_edits) return;
+    const node = target.closest('#chat .mes[mesid]');
+    if (node) return onMessageEdited(node.getAttribute('mesid'));
+}
+
 async function onChatChanged() {
+    lastEdit = null;
     epoch++;
     generation = regeneration = reviewJob = stoppedReply = null;
-    closeChoice();
+    choices.clear();
     injectCurrent(null, null);
     await refreshUI();
     await fillBooks();
@@ -681,12 +682,20 @@ async function onChatChanged() {
 
 async function startup() {
     buildPanel();
+    choices.observe();
     const c = ctx(), ev = c.event_types;
     c.eventSource.on(ev.GENERATION_AFTER_COMMANDS, onAfterCommands);
     c.eventSource.on(ev.GENERATION_ENDED, () => onGenerationEnd(false));
     c.eventSource.on(ev.GENERATION_STOPPED, () => onGenerationEnd(true));
     c.eventSource.on(ev.MESSAGE_RECEIVED, onMessageReceived);
-    c.eventSource.on(ev.CHARACTER_MESSAGE_RENDERED, updateRenderedNotice);
+    c.eventSource.on(ev.CHARACTER_MESSAGE_RENDERED, index => {
+        updateRenderedNotice(index);
+        choices.repaint();
+    });
+    c.eventSource.on(ev.MORE_MESSAGES_LOADED, choices.repaint);
+    c.eventSource.on(ev.MESSAGE_EDITED, onMessageEdited);
+    c.eventSource.on(ev.MESSAGE_UPDATED, onMessageUpdated);
+    window.addEventListener('input', onAutoSave);
     c.eventSource.on(ev.CHAT_CHANGED, onChatChanged);
     c.eventSource.on(ev.MESSAGE_DELETED, () => {
         if (current(regeneration) && regeneration.index === ctx().chat.length
@@ -702,13 +711,13 @@ async function startup() {
     // Its subsequent MESSAGE_SWIPED is the first event with coherent extra.
     c.eventSource.on(ev.MESSAGE_SWIPED, async index => {
         const msg = ctx().chat[index];
-        if (!msg || msg.swipe_id === msg.swipes?.length) return;
+        if (!msg) return;
+        if (msg.swipe_id === msg.swipes?.length) { choices.hide(msg); return; }
         await onHistoryChanged();
         updateRenderedNotice(index);
     });
     if (ev.WORLDINFO_UPDATED) c.eventSource.on(ev.WORLDINFO_UPDATED, () => { bookCache.clear(); });
     if (ev.WORLDINFO_SETTINGS_UPDATED) c.eventSource.on(ev.WORLDINFO_SETTINGS_UPDATED, () => { bookCache.clear(); });
     await onChatChanged();
-    if (stateOf()?.pending) void openChoice();
 }
 jQuery(() => { void startup().catch(e => console.error('[Новелла] Ошибка запуска', e)); });

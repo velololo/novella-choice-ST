@@ -20,9 +20,15 @@ function hash(s) {
     return String(h);
 }
 
-function requireData(ok, detail = 'повреждены снимки состояния') {
-    if (!ok) throw new Error('Не удалось восстановить сюжет: ' + detail
-        + '. Генерация приостановлена. Проверь историю или восстанови резервную копию чата.');
+function requireData(ok, detail = 'повреждены снимки состояния', messageIndex) {
+    if (ok) return;
+    const hint = messageIndex === undefined
+        ? 'Проверь историю или восстанови резервную копию чата.'
+        : 'Если текст менялся, верни исходный ответ или выбери проверенный свайп.';
+    const error = new Error('Не удалось восстановить сюжет: ' + detail + '. Генерация приостановлена. ' + hint);
+    // Let the view display verified earlier decisions without accepting a partial state.
+    if (messageIndex !== undefined) error.messageIndex = messageIndex;
+    throw error;
 }
 
 function validateSnapshot(s, story) {
@@ -49,6 +55,10 @@ function swipeData(msg) {
 
 export function readAudit(msg) {
     return swipeData(msg)?.extra?.[MOD] ?? msg?.extra?.[MOD];
+}
+
+export function matchesReplyText(msg, audit = readAudit(msg)) {
+    return !!audit && typeof msg.mes === 'string' && audit.signature === messageSignature(audit, msg.mes);
 }
 
 export function writeAudit(msg, audit) {
@@ -207,8 +217,8 @@ export function project(state, story, chat, end = chat.length) {
         const duplicate = msg.swipe_info?.some((info, sid) =>
             sid !== (msg.swipe_id ?? 0) && info?.extra?.[MOD]?.id === a?.id && a?.id);
         requireData(a?.session === root.id && a.id && !duplicate && !seen.has(a.id) && a.checksum === checksum(a)
-            && typeof msg.mes === 'string' && a.signature === messageSignature(a, msg.mes),
-            'нет достоверной проверки ответа №' + (index + 1));
+            && matchesReplyText(msg, a),
+            'нет достоверной проверки ответа №' + (index + 1), index);
         seen.add(a.id);
         // Earlier variant changed or a middle reply disappeared. Its descendants
         // cannot contribute, even when their stage and step happen to coincide.
