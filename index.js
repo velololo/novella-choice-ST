@@ -1,26 +1,23 @@
-/* Новелла с выбором v2.0.5: header tolerance and trailing metadata-safe self-check parsing; technical tags retained in JSONL.
- * Imported SillyTavern Regex scripts hide the tags in display and older prompts.
- * No CSS-based message hiding, no destructive mutation of replies.
+/* Новелла с выбором v2.0.6: Story State Synchronization Hotfix.
+ * Technical tags stay in the original messages and swipes.
  */
 import {
-    collect, clean, createState, stageFor, snapshot, restore, gotoStage,
-    advance, choose, back, injection, parseGeneratedReply, headerMatches, judgePrompt, judgeResult,
+    collect, createState, stageFor, snapshot, advance, injection,
+    parseGeneratedReply, headerMatches, judgePrompt, judgeResult,
 } from './engine.mjs';
+import {
+    MOD, startSession, migrate, project, reconcile, recordAction, recordReply, readAudit, writeAudit, finalizeInterrupted,
+} from './history.mjs';
 
-const MOD = 'novella_choice';  // Same key as v1: chat progress is retained.
 const ctx = () => SillyTavern.getContext();
-let worldModule, scriptModule, sharedModule, bookCache = new Map();
-let PROCESSING = false, JUDGING = false, choiceOpen = false, generationLocked = false;
+let worldModule, sharedModule, choiceOpen = false;
+const bookCache = new Map();
+let epoch = 0, generation = null, regeneration = null, reviewJob = null;
+let stoppedReply = null;
 const $id = id => document.getElementById(id);
-const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const wait = ms => new Promise(r => setTimeout(r, ms));
 function notify(message, kind = 'info') {
     if (window.toastr?.[kind]) window.toastr[kind](message, '🔀 Новелла');
     else console.log('[Новелла]', message);
-}
-async function script() {
-    if (!scriptModule) scriptModule = import('../../../../script.js').catch(() => ({}));
-    return scriptModule;
 }
 async function shared() {
     if (!sharedModule) sharedModule = import('../../shared.js');
@@ -56,80 +53,62 @@ async function storyFor(state) {
 function stateOf() {
     const c = ctx(), state = c.chatMetadata?.[MOD];
     if (!state?.src?.name) return null;
-    // Upgrade from v1 without destroying existing chat progress.
-    if (state.v !== 2) {
-        state.v = 2;
-        state.mode = state.mode === 'manual' ? 'manual' : 'self';
-        state.lastReply = null;
-        state.beatSeen = false;
-    }
     // Earlier builds called the costly mode 'auto'; migration never silently charges for checks.
     if (state.mode === 'auto') state.mode = 'self';
     if (!['self', 'external', 'manual'].includes(state.mode)) state.mode = 'self';
     if (typeof state.reviewProfile !== 'string') state.reviewProfile = '';
     if (state.depth !== 0 && state.depth !== 2) state.depth = 0;
-    if (!Array.isArray(state.hist)) state.hist = [];
     return state;
 }
-async function saveState(state) {
+
+// ST reuses the chat array across chats (splice). Check the session object,
+// chat ID and load epoch too, including a reload of the same chat.
+function scope() {
+    const { chat, chatId } = ctx();
+    return { chat, chatId, epoch, state: stateOf() };
+}
+function current(ref) {
     const c = ctx();
-    if (!c.chatMetadata) throw new Error('Не удалось получить метаданные чата');
-    c.chatMetadata[MOD] = state;
-    await c.saveMetadata?.();
+    return ref && ref.epoch === epoch && ref.chat === c.chat && ref.chatId === c.chatId
+        && ref.state === (c.chatMetadata?.[MOD] ?? null);
 }
-async function injectCurrent(state, S) {
-    const c = ctx(), m = await script();
-    const fn = c.setExtensionPrompt || m.setExtensionPrompt;
-    const types = c.extension_prompt_types || m.extension_prompt_types || { IN_CHAT: 1 };
-    const roles = c.extension_prompt_roles || m.extension_prompt_roles || { SYSTEM: 0 };
-    if (typeof fn !== 'function') throw new Error('setExtensionPrompt недоступен');
-    fn(MOD, state && S ? injection(state, S) : '', types.IN_CHAT, state?.depth ?? 0, false, roles.SYSTEM);
+function saveState(state) {
+    const c = ctx();
+    if (c.chatMetadata?.[MOD] === state) return c.saveMetadata();
 }
-async function commit(state, S) {
-    await saveState(state);
-    await injectCurrent(state, S);
+function injectCurrent(state, S) {
+    const c = ctx();
+    c.setExtensionPrompt(MOD, state && S ? injection(state, S) : '',
+        c.extension_prompt_types?.IN_CHAT ?? 1, state?.depth ?? 0, false, c.extension_prompt_roles?.SYSTEM ?? 0);
+}
+function commit(state, S, persist = true) {
+    if (ctx().chatMetadata?.[MOD] !== state) return;
+    if (!state.pending || modalHead !== activeHead(state)) closeChoice();
+    injectCurrent(state, S);
     render(state, S);
+    if (persist) return saveState(state);
 }
-function sameChat(chatRef) { return ctx().chat === chatRef; }
-async function storeChat() {
-    // A direct mutation is intentional: MESSAGE_RECEIVED fires before the reply is rendered.
-    const c = ctx();
-    if (typeof c.saveChat === 'function') await c.saveChat();
+function reportError(error) {
+    closeChoice();
+    injectCurrent(null, null);
+    render(null, null, error.message);
+    notify(error.message, 'warning');
 }
-function currentMessage(id) {
-    const chat = ctx().chat || [];
-    const index = Number.isInteger(id) && chat[id] && !chat[id].is_user && !chat[id].is_system
-        ? id : chat.findLastIndex(m => m && !m.is_user && !m.is_system);
-    return { index, msg: chat[index] };
-}
-function messageSignature(msg, index) {
-    return `${index}|${msg?.swipe_id ?? 0}|${hash(msg?.mes || '')}`;
-}
-function hash(s) {
-    let h = 5381;
-    for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
-    return String(h);
-}
-function swipeData(msg) {
-    const sid = msg.swipe_id ?? 0;
-    return Array.isArray(msg.swipe_info) ? msg.swipe_info[sid] : null;
-}
-function readAudit(msg) { return swipeData(msg)?.extra?.[MOD] || null; }
-function writeAudit(msg, audit) {
-    if (!msg.extra || typeof msg.extra !== 'object') msg.extra = {};
-    msg.extra[MOD] = audit;
-    const info = swipeData(msg);
-    if (info) {
-        if (!info.extra || typeof info.extra !== 'object') info.extra = {};
-        info.extra[MOD] = structuredClone(audit);
+function inactive(abort) {
+    if (ctx().chatMetadata?.[MOD] != null) {
+        abort?.(true);
+        reportError(new Error('В метаданных нет названия сюжетного лорбука. Восстанови резервную копию чата.'));
+        return;
     }
+    injectCurrent(null, null);
+    render(null, null);
 }
 // Technical tags stay in msg.mes and msg.swipes. Regex (display-only / prompt-only)
 // filters them ephemerally; the engine only reads their metadata.
 function updateRenderedNotice(index) {
     const msg = (ctx().chat || [])[index];
     if (!msg || msg.is_user || msg.is_system) return;
-    const audit = readAudit(msg) || msg.extra?.[MOD];
+    const audit = readAudit(msg);
     const messageNode = document.querySelector(`#chat .mes[mesid="${index}"]`);
     const textNode = messageNode?.querySelector('.mes_text');
     if (!textNode) return; // ST will notify us again when the message is rendered.
@@ -156,37 +135,107 @@ function recentMessages(index) {
         text: m.is_user ? String(m.mes || '') : parseGeneratedReply(m.mes).cleanText,
     }));
 }
-async function rawAudit(prompt, profileId = '') {
-    JUDGING = true;
-    try {
-        if (profileId) {
-            // A saved Connection Manager profile supplies provider, model, endpoint and key.
-            // The active writing model/preset is NOT switched globally.
-            const { ConnectionManagerRequestService: svc } = await shared();
-            const messages = [{ role: 'system', content: 'You are a strict plot continuity auditor. Return only JSON.' },
-                { role: 'user', content: prompt }];
-            const profile = svc.getProfile(profileId);
-            const kind = svc.validateProfile(profile).selected;
-            const request = kind === 'textgenerationwebui' ? svc.constructPrompt(messages, profileId) : messages;
-            const result = await svc.sendRequest(profileId, request, 320,
-                { stream: false, extractData: true, includePreset: false });
-            return String(result?.content ?? '');
-        }
-        const c = ctx(), m = await script(), generate = c.generateRaw || m.generateRaw;
-        if (typeof generate !== 'function') throw new Error('generateRaw не поддерживается SillyTavern');
-        return String(await generate({
-            systemPrompt: 'You are a strict plot continuity auditor. Return only JSON.',
-            prompt, responseLength: 320,
-        }) || '');
-    } finally { JUDGING = false; }
+
+async function rawAudit(prompt, profileId, job) {
+    if (profileId) {
+        // A saved Connection Manager profile supplies provider, model, endpoint and key.
+        // The active writing model/preset is NOT switched globally.
+        const { ConnectionManagerRequestService: svc } = await shared();
+        if (!validReview(job)) return;
+        const messages = [{ role: 'system', content: 'You are a strict plot continuity auditor. Return only JSON.' },
+            { role: 'user', content: prompt }];
+        const profile = svc.getProfile(profileId);
+        const kind = svc.validateProfile(profile).selected;
+        const request = kind === 'textgenerationwebui' ? svc.constructPrompt(messages, profileId) : messages;
+        const result = await svc.sendRequest(profileId, request, 320,
+            { stream: false, extractData: true, includePreset: false });
+        return String(result?.content ?? '');
+    }
+    const generate = ctx().generateRaw;
+    if (typeof generate !== 'function') throw new Error('generateRaw не поддерживается SillyTavern');
+    return String(await generate({
+        systemPrompt: 'You are a strict plot continuity auditor. Return only JSON.',
+        prompt, responseLength: 320,
+    }) || '');
 }
-async function processReply(chatRef, message, index, before, parsed, audit) {
-    PROCESSING = true;
+
+function validReview(job) {
+    if (reviewJob !== job || !current(job)) return false;
+    const { msg, chat, index, sid, text, audit, state, story } = job;
+    if (chat[index] !== msg || (msg.swipe_id ?? 0) !== sid || msg.mes !== text || readAudit(msg)?.id !== audit.id) return false;
+    return project(state, story, chat).head === audit.id;
+}
+
+function discardStaleReview() {
+    if (!reviewJob) return;
     try {
-        const state = stateOf();
-        if (!state || !sameChat(chatRef)) return;
-        const S = await storyFor(state);
-        if (!sameChat(chatRef)) return;
+        if (!validReview(reviewJob)) reviewJob = null;
+    } catch (error) {
+        reviewJob = null;
+        reportError(error);
+    }
+}
+
+async function checkExternally(job) {
+    if (job.started) return;
+    job.started = true;
+    const { story: S, msg, audit, index, prompt, draft } = job;
+    try {
+        if (!validReview(job)) return;
+        let review, failure;
+        try {
+            review = judgeResult(await rawAudit(prompt, draft.reviewProfile, job));
+        } catch (error) {
+            failure = error;
+        }
+        if (!validReview(job)) return;
+        draft.warning = '';
+        if (failure) {
+            draft.warning = 'Внешняя проверка недоступна: ' + (failure?.cause?.message || failure.message || failure) + '. Пост сохранён.';
+            draft.lastCheck = 'Ошибка API проверяющего';
+        } else {
+            audit.review = review;
+            draft.lastCheck = review.reason || 'Результат проверки';
+            if (!review.valid) {
+                draft.warning = 'Проверяющий не вернул корректный JSON. Пост сохранён, шаг заморожен.';
+            } else if (review.overrun) {
+                draft.warning = 'Проверяющий обнаружил возможное нарушение границы шага.'
+                    + (review.evidence ? ' Фрагмент: «' + review.evidence.slice(0, 160) + '»' : '');
+            } else if (!review.aligned) {
+                draft.warning = 'Проверяющий сомневается в соответствии текущей сцене. Пост сохранён; переход вручную.';
+            } else if (review.complete) {
+                advance(draft, S);
+            }
+        }
+        audit.warning = draft.warning;
+        audit.after = snapshot(draft);
+        writeAudit(msg, audit);
+        reconcile(job.state, S, job.chat);
+        reviewJob = null;
+        updateRenderedNotice(index);
+        if (draft.warning) notify(draft.warning, 'warning');
+        if (draft.pending) void openChoice();
+        await commit(job.state, S);
+    } catch (error) {
+        if (current(job)) reportError(error);
+    } finally {
+        if (reviewJob === job) reviewJob = null;
+    }
+}
+
+function processReply(request, msg, interrupted) {
+    const { story: S, cursor, index, chat } = request;
+    // Never mutate live state during a check. Use exactly the projected input
+    // used by the interceptor, also for invalid or incomplete replacements.
+    const state = { ...request.state, ...structuredClone(cursor.snap) };
+    const parsed = parseGeneratedReply(msg.mes);
+    const audit = { valid: parsed.valid };
+    let prompt;
+    if (interrupted) {
+        state.warning = 'Генерация прервана. Переход не засчитан.';
+        state.lastCheck = 'Нет завершённого ответа';
+        audit.interrupted = true;
+    } else if (!state.done) {
         const headerOK = headerMatches(parsed, state, S);
         // The raw message includes technical tags; they are not artistic prose.
         const proseOK = !!parsed.cleanText?.trim();
@@ -222,92 +271,71 @@ async function processReply(chatRef, message, index, before, parsed, audit) {
                     state.lastCheck = 'Самопроверка: цель ещё не выполнена';
                 }
             } else if (state.mode === 'external') {
-                try {
-                    const prompt = judgePrompt(state, S, parsed.cleanText, parsed.header, recentMessages(index));
-                    const review = judgeResult(await rawAudit(prompt, state.reviewProfile || ''));
-                    if (!sameChat(chatRef)) return;
-                    audit.review = review;
-                    state.lastCheck = review.reason || 'Результат проверки';
-                    if (!review.valid) {
-                        state.warning = 'Проверяющий не вернул корректный JSON. Пост сохранён, шаг заморожен.';
-                    } else if (review.overrun) {
-                        state.warning = 'Проверяющий обнаружил возможное нарушение границы шага.'
-                            + (review.evidence ? ' Фрагмент: «' + review.evidence.slice(0, 160) + '»' : '');
-                    } else if (!review.aligned) {
-                        state.warning = 'Проверяющий сомневается в соответствии текущей сцене. Пост сохранён; переход вручную.';
-                    } else if (review.complete) {
-                        advance(state, S);
-                    }
-                } catch (err) {
-                    state.warning = 'Внешняя проверка недоступна: ' + (err?.cause?.message || err?.message || err) + '. Пост сохранён.';
-                    state.lastCheck = 'Ошибка API проверяющего';
-                }
+                prompt = judgePrompt(state, S, parsed.cleanText, parsed.header, recentMessages(index));
+                // A reload or switch during the request must never bill a second check.
+                state.lastCheck = 'Нет результата внешней проверки. Автопереход приостановлен.';
             } else {
                 state.lastCheck = 'Ручной режим: жду кнопку «Шаг выполнен»';
             }
         }
-        const finalSignature = messageSignature(message, index);
-        if (state.lastReply?.index === index) {
-            state.lastReply.after = snapshot(state);
-            state.lastReply.signature = finalSignature;
-        }
-        audit.warning = state.warning;
-        audit.signature = finalSignature;
-        audit.after = snapshot(state);
-        writeAudit(message, audit);
-        await commit(state, S);
-        await storeChat();
-        if (!sameChat(chatRef)) return;
-        setTimeout(() => updateRenderedNotice(index), 100);
+    }
+    const saved = recordReply(request.state, msg, cursor, { ...audit, after: snapshot(state), warning: state.warning });
+    reconcile(request.state, S, chat);
+    // ST saves the chat after MESSAGE_RECEIVED and completes swipe_info there.
+    // Saving inside non-streaming saveReply would persist a half-filled swipe.
+    commit(request.state, S, false);
+    updateRenderedNotice(index);
+    if (prompt) {
+        reviewJob = { ...request, msg, sid: msg.swipe_id ?? 0, text: msg.mes, audit: saved, prompt, draft: state };
+        // For non-streaming ST must finish saveReply before a second request.
+        // Streaming can emit GENERATION_ENDED before delivering the reply.
+        if (request.ended) void checkExternally(reviewJob);
+    } else {
         if (state.warning) notify(state.warning, 'warning');
         if (state.pending) void openChoice();
-    } catch (error) {
-        console.error('[Новелла]', error);
-        notify('Ошибка обработки ответа: ' + (error?.message || error), 'error');
-    } finally { PROCESSING = false; }
-}
-function onMessageReceived(id, type) {
-    if (JUDGING || /quiet|impersonate|extension/i.test(String(type || ''))) return;
-    const state = stateOf();
-    if (!state) return;
-    if (PROCESSING) return;
-    const chatRef = ctx().chat;
-    const { index, msg } = currentMessage(id);
-    if (!msg || index < 0 || !msg.mes) return;
-    const originalSignature = messageSignature(msg, index);
-    if (state.lastReply?.signature === originalSignature) return;
-    if (state.lastReply?.index === index) {
-        // Regeneration/swipe: do not count this same assistant slot twice.
-        restore(state, state.lastReply.before);
     }
-    const saved = readAudit(msg);
-    if (saved?.after && saved.signature === originalSignature) {
-        restore(state, saved.after);
-        state.lastReply = { index, signature: originalSignature, before: saved.before, after: saved.after };
-        void storyFor(state).then(S => commit(state, S)).catch(e => notify(e.message, 'error'));
-        setTimeout(() => updateRenderedNotice(index), 100);
+}
+
+function responseFor(request) {
+    const { chat, index, target, sid, previous, old } = request;
+    const msg = chat[index];
+    if (!msg || msg.is_user || msg.is_system || chat.length !== index + 1 || chat[index - 1] !== previous) return null;
+    if (old && (old === msg || (readAudit(old)?.id && readAudit(old).id === readAudit(msg)?.id))) return null;
+    if (target && (target !== msg || msg.swipe_id !== sid)) return null;
+    // ST emits MESSAGE_SWIPED with the *old* text and an out-of-range new ID.
+    if (request.type === 'swipe' && sid >= msg.swipes.length) return null;
+    return msg;
+}
+
+function onMessageReceived(index, type) {
+    if (/quiet|impersonate|extension|first_message/i.test(type)) return;
+    // Stop can precede onFinishStreaming's final text cleanup. Update only
+    // the interrupted variant's fingerprint, never run a second transition.
+    const stopped = stoppedReply;
+    if (current(stopped) && index === stopped.index && stopped.msg === stopped.chat[index]
+        && stopped.sid === stopped.msg.swipe_id) {
+        stoppedReply = null;
+        try {
+            finalizeInterrupted(stopped.msg, stopped.id);
+            reconcile(stopped.state, stopped.story, stopped.chat);
+            commit(stopped.state, stopped.story, false);
+        } catch (error) { reportError(error); }
         return;
     }
-    const before = snapshot(state);
-    const parsed = parseGeneratedReply(msg.mes);
-    if (state.done || state.pending) {
-        // No direct mutation: even a reply while choice is pending remains intact.
-        notify('Ожидается выбор или финал; этот ответ не меняет сюжет', 'warning');
-        return;
-    }
-    const signature = messageSignature(msg, index);
-    state.lastReply = { index, signature, before };
-    const audit = { before, header: parsed.header, selfCheck: parsed.check, valid: parsed.valid, signature };
-    writeAudit(msg, audit);
-    // Never overwrite chat text or swipe data. Regex display masking is handled by ST.
-    // Defer any optional auditor request to avoid nested generation deadlocks.
-    PROCESSING = true;
-    setTimeout(() => {
-        void processReply(chatRef, msg, index, before, parsed, audit).finally(() => {
-            if (sameChat(chatRef)) updateRenderedNotice(index);
-        });
-    }, 100);
+    const request = generation;
+    if (!current(request) || index !== request.index) return;
+    const msg = responseFor(request);
+    if (!msg) return;
+    generation = null; // consume once, before any asynchronous work
+    try {
+        const prefix = project(request.state, request.story, request.chat, index);
+        if (prefix.head !== request.cursor.head) throw new Error('История изменилась во время генерации. Переход не засчитан.');
+        const stream = ctx().streamingProcessor;
+        const aborted = stream !== request.previousStream && (stream?.isStopped || stream?.abortController?.signal.aborted);
+        processReply(request, msg, request.interrupted || aborted);
+    } catch (error) { reportError(error); }
 }
+
 function status(state, S) {
     if (!state) return 'Не запущено. Выбери сюжетный лорбук и нажми «Запустить».\n\nНе подключай этот же лорбук как обычный активный World Info: иначе SillyTavern может показать модели будущие стадии.';
     const st = S && stageFor(state, S);
@@ -340,15 +368,25 @@ function render(state, S, error = '') {
     if (depth) depth.value = String(state?.depth ?? 0);
     if (S) fillStages(S);
 }
+
 async function refreshUI() {
-    const state = stateOf();
-    if (!state) { await injectCurrent(null, null); render(null, null); return; }
-    try { const S = await storyFor(state); await injectCurrent(state, S); render(state, S); }
-    catch (e) { await injectCurrent(null, null); render(state, null, e?.message || String(e)); }
+    const ref = scope();
+    const { state, chat } = ref;
+    if (!state) return inactive();
+    try {
+        const S = await storyFor(state);
+        if (!current(ref) || generation) return;
+        const migrated = migrate(state, S, chat);
+        const { changed } = reconcile(state, S, chat);
+        await commit(state, S, migrated || changed);
+    } catch (error) {
+        if (current(ref)) reportError(error);
+    }
 }
 async function fillProfiles() {
     const select = $id('nv2-review-profile');
     if (!select) return;
+    const ref = scope();
     const selected = stateOf()?.reviewProfile || select.value || '';
     const options = [new Option('Текущая модель (без отдельного профиля)', '')];
     try {
@@ -359,6 +397,7 @@ async function fillProfiles() {
     } catch (error) {
         console.warn('[Новелла] Профили Connection Manager недоступны', error);
     }
+    if (!current(ref)) return;
     select.replaceChildren(...options);
     if (options.some(o => o.value === selected)) select.value = selected;
     else if (selected) {
@@ -368,8 +407,8 @@ async function fillProfiles() {
 }
 async function fillBooks() {
     const select = $id('nv2-book'); if (!select) return;
-    const selected = stateOf()?.src.name || select.value;
     const names = await worldNames();
+    const selected = stateOf()?.src.name || select.value;
     select.replaceChildren(...names.map(n => {
         const opt = new Option(n, n); opt.selected = n === selected; return opt;
     }));
@@ -381,9 +420,14 @@ function fillStages(S) {
     select.replaceChildren(...options);
     if (options.some(o => o.value === previous)) select.value = previous;
 }
-let modalNode = null;
+
+function activeHead(state) {
+    const anchor = state.lastReply ? readAudit(ctx().chat[state.lastReply.index]) : state.timeline;
+    return anchor?.actions?.at(-1)?.id ?? anchor?.id;
+}
+let modalNode = null, modalHead = null;
 function closeChoice() {
-    modalNode?.remove(); modalNode = null; choiceOpen = false;
+    modalNode?.remove(); modalNode = null; modalHead = null; choiceOpen = false;
     const s = stateOf();
     const fab = $id('nv2-fab');
     if (fab) fab.hidden = !s?.pending;
@@ -391,10 +435,14 @@ function closeChoice() {
 async function openChoice() {
     if (choiceOpen) return;
     const state = stateOf(); if (!state?.pending) return;
+    const ref = scope(), head = activeHead(state);
+    if (!head || generation) return;
     try {
         const S = await storyFor(state);
+        if (!current(ref) || choiceOpen || generation || project(state, S, ref.chat).head !== head) return;
         const stage = stageFor(state, S);
-        if (!stage?.choice || !stateOf()?.pending) return;
+        if (!stage?.choice || !state.pending) return;
+        modalHead = head;
         choiceOpen = true;
         const overlay = document.createElement('div');
         overlay.className = 'nv2-overlay'; overlay.setAttribute('role', 'presentation');
@@ -407,13 +455,13 @@ async function openChoice() {
             const button = document.createElement('button'); button.type = 'button';
             button.className = 'nv2-option'; button.textContent = opt.label;
             button.addEventListener('click', () => {
+                if (!current(ref) || modalHead !== head || !state.pending) return;
                 closeChoice();
                 void runAction(async () => {
-                    const s = stateOf(); const story = await storyFor(s);
-                    if (!s.pending || s.stage !== state.stage) return;
-                    choose(s, story, i); s.beatSeen = false;
-                    await commit(s, story);
-                    notify(`Выбрано: ${opt.label}`, 'success');
+                    if (project(state, S, ref.chat).head !== head) return;
+                    recordAction(state, S, ref.chat, 'choice', i);
+                    await commit(state, S);
+                    if (current(ref)) notify(`Выбрано: ${opt.label}`, 'success');
                 });
             });
             dialog.append(button);
@@ -435,12 +483,28 @@ async function openChoice() {
         document.body.append(overlay); modalNode = overlay;
         dialog.querySelector('button')?.focus();
         render(state, S);
-    } catch (error) { choiceOpen = false; notify(error.message, 'error'); }
+    } catch (error) { if (current(ref)) reportError(error); }
 }
 async function runAction(fn) {
-    if (PROCESSING) { notify('Сначала завершится проверка ответа', 'warning'); return; }
+    if (generation || reviewJob) { notify('Сначала завершится генерация или проверка ответа', 'warning'); return; }
     try { await fn(); }
     catch (error) { console.error('[Новелла]', error); notify(error?.message || String(error), 'error'); }
+}
+
+function changeStory(kind, value) {
+    return runAction(async () => {
+        const ref = scope();
+        const { state, chat } = ref;
+        if (!state) return;
+        const S = await storyFor(state);
+        if (!current(ref) || generation || reviewJob) return;
+        migrate(state, S, chat);
+        reconcile(state, S, chat);
+        if (['mode', 'reviewProfile', 'depth'].includes(kind)) state[kind] = value;
+        else recordAction(state, S, chat, kind, value);
+        await commit(state, S);
+        if (current(ref) && state.pending) void openChoice();
+    });
 }
 function buildPanel() {
     const host = $id('extensions_settings2') || $id('extensions_settings');
@@ -448,7 +512,7 @@ function buildPanel() {
     host.insertAdjacentHTML('beforeend', `
     <div class="nv2-panel" id="nv2-panel">
       <div class="inline-drawer">
-        <div class="inline-drawer-toggle inline-drawer-header"><b>🔀 Новелла с выбором v2.0.5</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+        <div class="inline-drawer-toggle inline-drawer-header"><b>🔀 Новелла с выбором v2.0.6</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
         <div class="inline-drawer-content">
           <label for="nv2-book">Сюжетный лорбук</label>
           <div class="nv2-row"><select class="text_pole" id="nv2-book"></select><button class="menu_button nv2-icon" id="nv2-refresh" type="button" title="Обновить">↻</button></div>
@@ -474,97 +538,177 @@ function buildPanel() {
     fab.type = 'button'; fab.textContent = '🔀 Сделать выбор'; fab.hidden = true;
     fab.addEventListener('click', openChoice); document.body.append(fab);
     $id('nv2-review-refresh').addEventListener('click', () => runAction(fillProfiles));
-    $id('nv2-review-profile').addEventListener('change', () => runAction(async () => {
-        const s = stateOf(); if (!s) return;
-        s.reviewProfile = $id('nv2-review-profile').value;
-        await commit(s, await storyFor(s));
-    }));
+    $id('nv2-review-profile').addEventListener('change', () => changeStory('reviewProfile', $id('nv2-review-profile').value));
     $id('nv2-refresh').addEventListener('click', () => runAction(async () => { bookCache.clear(); await fillBooks(); notify('Список обновлён'); }));
     $id('nv2-start').addEventListener('click', () => runAction(async () => {
+        const ref = scope();
         const name = $id('nv2-book').value;
         if (!name) throw new Error('Выбери лорбук');
         bookCache.delete(name);
         const S = collect(await loadBook(name));
+        if (!current(ref) || generation || reviewJob) return;
         if (!S.order.length) throw new Error('Не нашла стадий в лорбуке');
         if (S.warnings.length) notify('Проверь сюжет: ' + S.warnings.slice(0, 2).join('; '), 'warning');
         const state = createState(name, S);
+        if (!ctx().chatMetadata) throw new Error('Не удалось получить метаданные чата');
+        startSession(state, ref.chat);
+        ctx().chatMetadata[MOD] = state;
+        closeChoice();
         await commit(state, S);
-        notify('Сюжет запущен в текущем чате', 'success');
-        if (state.pending) void openChoice();
+        if (stateOf() === state) notify('Сюжет запущен в текущем чате', 'success');
     }));
     $id('nv2-choice').addEventListener('click', openChoice);
-    $id('nv2-next').addEventListener('click', () => runAction(async () => {
-        const s = stateOf(); if (!s) return;
-        const S = await storyFor(s);
-        if (!s.beatSeen && !stageFor(s, S)?.ending) throw new Error('Для этого шага ещё не было ответа модели. Сначала получи хотя бы один ответ.');
-        advance(s, S); s.warning = ''; s.lastCheck = 'Ручной переход';
-        await commit(s, S);
-        if (s.pending) void openChoice();
-    }));
-    $id('nv2-back').addEventListener('click', () => runAction(async () => {
-        const s = stateOf(); if (!s) return;
-        const S = await storyFor(s);
-        back(s, S); s.warning = ''; s.lastCheck = '';
-        await commit(s, S);
-        if (s.pending) void openChoice();
-    }));
-    $id('nv2-go').addEventListener('click', () => runAction(async () => {
-        const s = stateOf(); if (!s) return;
-        const S = await storyFor(s);
-        gotoStage(s, S, $id('nv2-stage').value);
-        await commit(s, S);
-        if (s.pending) void openChoice();
-    }));
-    $id('nv2-mode').addEventListener('change', () => runAction(async () => {
-        const s = stateOf(); if (!s) return;
-        s.mode = $id('nv2-mode').value;
-        await commit(s, await storyFor(s));
-    }));
-    $id('nv2-depth').addEventListener('change', () => runAction(async () => {
-        const s = stateOf(); if (!s) return;
-        s.depth = Number($id('nv2-depth').value);
-        await commit(s, await storyFor(s));
-    }));
+    $id('nv2-next').addEventListener('click', () => changeStory('next'));
+    $id('nv2-back').addEventListener('click', () => changeStory('back'));
+    $id('nv2-go').addEventListener('click', () => changeStory('goto', $id('nv2-stage').value));
+    $id('nv2-mode').addEventListener('change', () => changeStory('mode', $id('nv2-mode').value));
+    $id('nv2-depth').addEventListener('change', () => changeStory('depth', Number($id('nv2-depth').value)));
     $id('nv2-off').addEventListener('click', () => runAction(async () => {
         closeChoice();
         const c = ctx(); if (c.chatMetadata) delete c.chatMetadata[MOD];
+        injectCurrent(null, null); render(null, null);
         await c.saveMetadata?.();
-        await injectCurrent(null, null); render(null, null);
     }));
 }
-// Executed immediately before prompt construction, including regenerations.
-// Do NOT intercept the separate validator request.
+
+// Generate('regenerate') removes the assistant message before running
+// interceptors. Capture its prefix before ST emits MESSAGE_DELETED.
+async function onAfterCommands(type, options, dryRun) {
+    if (dryRun || /quiet|impersonate/.test(type)) return;
+    regeneration = stoppedReply = null;
+    const ref = scope();
+    const { state, chat } = ref;
+    const old = chat.at(-1);
+    if (!state || type !== 'regenerate' || !old || old.is_user || old.is_system) return;
+    try {
+        const S = await storyFor(state);
+        if (!current(ref)) return;
+        migrate(state, S, chat);
+        const cursor = project(state, S, chat, chat.length - 1);
+        regeneration = { ...ref, cursor, old, index: chat.length - 1 };
+    } catch (error) {
+        if (current(ref)) regeneration = { ...ref, error };
+    }
+}
+
 window.novellaChoiceBeforeGenerate = async function (_chat, _contextSize, abort, type) {
-    if (JUDGING || /quiet|impersonate/i.test(String(type || ''))) return;
-    const state = stateOf(); if (!state) return;
-    if (PROCESSING) { abort(true); notify('Проверка предыдущего ответа ещё не завершена', 'warning'); return; }
-    if (state.pending) { abort(true); notify('Сначала выбери вариант продолжения', 'warning'); void openChoice(); return; }
-    try { await injectCurrent(state, await storyFor(state)); }
-    catch (e) { abort(true); notify('Невозможно подготовить сцену: ' + e.message, 'error'); }
+    if (/quiet|impersonate/.test(type)) return;
+    const ref = scope();
+    const { state, chat } = ref;
+    if (!state) return inactive(abort);
+    const prior = type === 'regenerate' && current(regeneration) ? regeneration : null;
+    regeneration = null;
+    try {
+        if (prior?.error) throw prior.error;
+        const S = await storyFor(state);
+        if (!current(ref)) { abort(true); return; }
+        discardStaleReview();
+        if (reviewJob || generation) {
+            abort(true); notify('Проверка предыдущего ответа ещё не завершена', 'warning'); return;
+        }
+        migrate(state, S, chat);
+        const target = ['swipe', 'continue'].includes(type) ? chat.at(-1) : null;
+        const index = target ? chat.length - 1 : chat.length;
+        const cursor = prior || target ? project(state, S, chat, index) : reconcile(state, S, chat);
+        if (prior && (prior.index !== index || prior.cursor.head !== cursor.head)) {
+            throw new Error('История изменилась во время регенерации. Повтори запрос.');
+        }
+        if (cursor.changed) commit(state, S, false);
+        if (cursor.snap.pending) {
+            abort(true); notify('Сначала выбери вариант продолжения', 'warning'); void openChoice(); return;
+        }
+        closeChoice();
+        injectCurrent({ ...state, ...cursor.snap }, S);
+        generation = {
+            ...ref, story: S, type, cursor, target, index, old: prior?.old,
+            sid: target?.swipe_id, previous: chat[index - 1], previousStream: ctx().streamingProcessor,
+        };
+    } catch (error) {
+        abort(true);
+        if (current(ref)) reportError(error);
+    }
 };
-async function startup() {
-    buildPanel();
+
+async function onGenerationEnd(stopped) {
+    regeneration = null;
+    if (reviewJob && !stopped) void checkExternally(reviewJob);
+    const request = generation;
+    if (!current(request)) return;
+    const stream = ctx().streamingProcessor;
+    const msg = responseFor(request);
+    if (msg && (request.type !== 'continue' || (stream && stream !== request.previousStream))) {
+        // Streaming unblocks the UI (GENERATION_ENDED) *before* MESSAGE_RECEIVED.
+        // On a stream error a swipe may never receive MESSAGE_RECEIVED.
+        if (!stopped && !stream?.isStopped && !stream?.abortController?.signal.aborted) {
+            request.ended = true;
+            return;
+        }
+        request.interrupted = true;
+        onMessageReceived(request.index, request.type);
+        stoppedReply = { ...request, msg, sid: msg.swipe_id, id: readAudit(msg)?.id };
+        if (stream?.isStopped) await saveState(request.state);
+        return;
+    }
+    generation = null;
+    if (request.type === 'swipe' && request.target?.swipe_id === request.target?.swipes?.length) {
+        // ST will clamp the empty slot back to the previous variant in endSwipe.
+        injectCurrent(request.state, request.story);
+        render(request.state, request.story);
+        return;
+    }
+    // A cancelled regenerate may actually have removed the reply. Trust only
+    // what ST retained (including a restored original if one exists).
+    await refreshUI();
+}
+
+async function onHistoryChanged() {
+    discardStaleReview();
+    generation = stoppedReply = null;
+    closeChoice();
+    await refreshUI();
+}
+
+async function onChatChanged() {
+    epoch++;
+    generation = regeneration = reviewJob = stoppedReply = null;
+    closeChoice();
+    injectCurrent(null, null);
+    await refreshUI();
     await fillBooks();
     await fillProfiles();
-    await refreshUI();
+    document.querySelectorAll('#chat .mes[mesid]').forEach(el => updateRenderedNotice(Number(el.getAttribute('mesid'))));
+}
+
+async function startup() {
+    buildPanel();
     const c = ctx(), ev = c.event_types;
+    c.eventSource.on(ev.GENERATION_AFTER_COMMANDS, onAfterCommands);
+    c.eventSource.on(ev.GENERATION_ENDED, () => onGenerationEnd(false));
+    c.eventSource.on(ev.GENERATION_STOPPED, () => onGenerationEnd(true));
     c.eventSource.on(ev.MESSAGE_RECEIVED, onMessageReceived);
-    // No generation-wide CSS class: it previously concealed user/assistant posts
-    // when a generation stalled. Regex handles finished technical blocks.
-    c.eventSource.on(ev.CHAT_CHANGED, async () => {
-        closeChoice(); await refreshUI(); await fillBooks(); await fillProfiles();
-        setTimeout(() => document.querySelectorAll('#chat .mes[mesid]').forEach(el => {
-            const index = Number(el.getAttribute('mesid'));
-            if (Number.isInteger(index)) updateRenderedNotice(index);
-        }), 500);
+    c.eventSource.on(ev.CHARACTER_MESSAGE_RENDERED, updateRenderedNotice);
+    c.eventSource.on(ev.CHAT_CHANGED, onChatChanged);
+    c.eventSource.on(ev.MESSAGE_DELETED, () => {
+        if (current(regeneration) && regeneration.index === ctx().chat.length
+            && !ctx().chat.includes(regeneration.old)) return;
+        // A repeated notification for the already removed regenerate target
+        // must not discard the request now using that same prefix.
+        if (current(generation) && generation.old && generation.index === generation.chat.length
+            && generation.previous === generation.chat.at(-1)
+            && ctx().streamingProcessor === generation.previousStream) return;
+        return onHistoryChanged();
     });
-    if (ev.MESSAGE_RENDERED) c.eventSource.on(ev.MESSAGE_RENDERED, id => {
-        const index = Number(id);
-        if (Number.isInteger(index) && index >= 0) setTimeout(() => updateRenderedNotice(index), 30);
+    // deleteSwipe emits MESSAGE_SWIPE_DELETED before loading the survivor.
+    // Its subsequent MESSAGE_SWIPED is the first event with coherent extra.
+    c.eventSource.on(ev.MESSAGE_SWIPED, async index => {
+        const msg = ctx().chat[index];
+        if (!msg || msg.swipe_id === msg.swipes?.length) return;
+        await onHistoryChanged();
+        updateRenderedNotice(index);
     });
-    if (ev.MESSAGE_SWIPED) c.eventSource.on(ev.MESSAGE_SWIPED, id => { void wait(50).then(() => onMessageReceived(id, 'swipe')); });
     if (ev.WORLDINFO_UPDATED) c.eventSource.on(ev.WORLDINFO_UPDATED, () => { bookCache.clear(); });
     if (ev.WORLDINFO_SETTINGS_UPDATED) c.eventSource.on(ev.WORLDINFO_SETTINGS_UPDATED, () => { bookCache.clear(); });
+    await onChatChanged();
     if (stateOf()?.pending) void openChoice();
 }
 jQuery(() => { void startup().catch(e => console.error('[Новелла] Ошибка запуска', e)); });
