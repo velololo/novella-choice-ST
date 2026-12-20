@@ -1,0 +1,12 @@
+{
+  "display_name": "🔀 Новелла с выбором (v2.0.5 Header Tolerance)",
+  "loading_order": 50,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "generate_interceptor": "novellaChoiceBeforeGenerate",
+  "author": "Vicky (original) / community rewrite for Velociraptor",
+  "version": "2.0.5",
+  "homePage": ""
+}
